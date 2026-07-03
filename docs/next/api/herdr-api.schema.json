@@ -3011,6 +3011,29 @@
           ],
           "type": "string"
         },
+        "PaneScrollParams": {
+          "properties": {
+            "amount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "direction": {
+              "$ref": "#/schemas/request/$defs/ScrollDirection"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "direction"
+          ],
+          "type": "object"
+        },
         "PaneSendInputParams": {
           "properties": {
             "keys": {
@@ -3644,6 +3667,13 @@
             "recent",
             "recent_unwrapped",
             "detection"
+          ],
+          "type": "string"
+        },
+        "ScrollDirection": {
+          "enum": [
+            "up",
+            "down"
           ],
           "type": "string"
         },
@@ -5443,6 +5473,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PaneSendInputParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.scroll",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneScrollParams"
             }
           },
           "required": [

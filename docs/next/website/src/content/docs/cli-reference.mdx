@@ -212,8 +212,15 @@ Send input:
 ```bash
 herdr pane send-text <pane_id> <text>
 herdr pane send-keys <pane_id> <key> [key ...]
+herdr pane scroll <pane_id> up|down [--amount N]
 herdr pane run <pane_id> <command>
 ```
+
+`pane scroll` drives a pane's app like the mouse wheel: `--amount` is the number
+of wheel notches (default `3`, clamped to `1`–`30`). Apps with mouse reporting
+receive wheel reports, alternate-screen apps that enabled alternate scroll
+receive arrow keys, and a plain shell pane reports `no_scroll_target` — read its
+scrollback with `pane read --source recent` instead.
 
 `<key>` uses Herdr key-combo syntax: plain printable keys such as `a`,
 special keys such as `enter`, `tab`, `esc`, `backspace`, `left`, `right`,

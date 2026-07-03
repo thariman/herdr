@@ -10,9 +10,9 @@ use crate::api::schema::{
     PaneProcessInfoProcess, PaneReadParams, PaneReadResult, PaneReleaseAgentParams,
     PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
     PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
-    PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneSwapParams,
-    PaneSwapReason, PaneSwapResult, PaneTarget, PaneZoomMode, PaneZoomParams, PaneZoomReason,
-    PaneZoomResult, ResponseResult,
+    PaneScrollParams, PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams,
+    PaneSwapParams, PaneSwapReason, PaneSwapResult, PaneTarget, PaneZoomMode, PaneZoomParams,
+    PaneZoomReason, PaneZoomResult, ResponseResult, ScrollDirection,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -27,6 +27,13 @@ use super::super::api_helpers::{
 #[cfg(test)]
 use super::super::api_helpers::{METADATA_SOURCE_MAX_CHARS, METADATA_TTL_MAX_MS};
 use super::responses::{encode_error, encode_success};
+
+/// Wheel notches injected by `pane.scroll` when `amount` is omitted, and the
+/// clamp bounds applied to any caller-supplied amount. One notch mirrors a
+/// single desktop mouse-wheel event.
+const SCROLL_AMOUNT_DEFAULT: u32 = 3;
+const SCROLL_AMOUNT_MIN: u32 = 1;
+const SCROLL_AMOUNT_MAX: u32 = 30;
 
 impl App {
     pub(super) fn handle_pane_split(&mut self, id: String, params: PaneSplitParams) -> String {
@@ -1637,6 +1644,77 @@ impl App {
 
         encode_success(id, ResponseResult::Ok {})
     }
+
+    pub(super) fn handle_pane_scroll(&mut self, id: String, params: PaneScrollParams) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let amount = params
+            .amount
+            .unwrap_or(SCROLL_AMOUNT_DEFAULT)
+            .clamp(SCROLL_AMOUNT_MIN, SCROLL_AMOUNT_MAX);
+        let kind = match params.direction {
+            ScrollDirection::Up => crossterm::event::MouseEventKind::ScrollUp,
+            ScrollDirection::Down => crossterm::event::MouseEventKind::ScrollDown,
+        };
+
+        // Mirror the desktop wheel handler (App::forward_pane_wheel): apps with
+        // mouse reporting get encoded wheel reports, alternate-screen apps with
+        // alternate-scroll get arrow keys, and a plain primary screen has no
+        // injectable scroll target. Unlike the UI path we do not reset the
+        // server-side scroll viewport, so other API readers keep their view.
+        let bytes = match runtime.wheel_routing() {
+            Some(crate::pane::WheelRouting::MouseReport) => {
+                let (rows, cols) = runtime.current_size();
+                let column = cols / 2;
+                let row = rows / 2;
+                match runtime.encode_mouse_wheel(
+                    kind,
+                    crate::input::mouse::Position::Cell { column, row },
+                    crossterm::event::KeyModifiers::empty(),
+                ) {
+                    Some(bytes) => bytes,
+                    None => {
+                        return encode_error(
+                            id,
+                            "pane_send_failed",
+                            "failed to encode mouse wheel event",
+                        );
+                    }
+                }
+            }
+            Some(crate::pane::WheelRouting::AlternateScroll) => {
+                match runtime.encode_alternate_scroll(kind) {
+                    Some(bytes) => bytes,
+                    None => {
+                        return encode_error(
+                            id,
+                            "pane_send_failed",
+                            "failed to encode alternate-scroll key",
+                        );
+                    }
+                }
+            }
+            Some(crate::pane::WheelRouting::HostScroll) | None => {
+                return encode_error(
+                    id,
+                    "no_scroll_target",
+                    "pane has ordinary scrollback; read it with pane.read",
+                );
+            }
+        };
+
+        for _ in 0..amount {
+            if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes.clone())) {
+                return encode_error(id, "pane_send_failed", err.to_string());
+            }
+        }
+
+        encode_success(id, ResponseResult::Ok {})
+    }
 }
 
 fn normalize_presentation_text(value: Option<String>) -> Option<String> {
@@ -2249,6 +2327,200 @@ mod tests {
         assert_eq!(error.error.code, "invalid_key");
         assert_eq!(error.error.message, format!("unsupported key {raw_key}"));
         assert!(rx.try_recv().is_err());
+    }
+
+    fn app_with_scroll_runtime(
+        capacity: usize,
+        setup: &[u8],
+    ) -> (App, String, tokio::sync::mpsc::Receiver<bytes::Bytes>) {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, capacity);
+        // Drive the pane's terminal into the requested mode (mouse reporting,
+        // alternate screen, alternate scroll) before wiring it into the app.
+        runtime.test_process_pty_bytes(setup);
+        while rx.try_recv().is_ok() {}
+        app.state.insert_test_runtime(pane_id, runtime);
+        (app, public_pane_id, rx)
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_injects_wheel_reports_for_mouse_reporting_pane() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(64, b"\x1b[?1000h\x1b[?1006h");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Up,
+                amount: Some(2),
+            }),
+        });
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[<64;41;13M")
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[<64;41;13M")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_down_uses_wheel_down_button() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(64, b"\x1b[?1000h\x1b[?1006h");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Down,
+                amount: Some(1),
+            }),
+        });
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[<65;41;13M")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_sends_arrow_keys_in_alternate_screen() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(64, b"\x1b[?1049h\x1b[?1007h");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Down,
+                amount: Some(2),
+            }),
+        });
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(b"\x1b[B"));
+        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(b"\x1b[B"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_defaults_amount_to_three_notches() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(64, b"\x1b[?1000h\x1b[?1006h");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Up,
+                amount: None,
+            }),
+        });
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        for _ in 0..3 {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                bytes::Bytes::from_static(b"\x1b[<64;41;13M")
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_clamps_large_amount_to_thirty() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(64, b"\x1b[?1000h\x1b[?1006h");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Up,
+                amount: Some(100),
+            }),
+        });
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 30);
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_clamps_zero_amount_to_one() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(64, b"\x1b[?1000h\x1b[?1006h");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Up,
+                amount: Some(0),
+            }),
+        });
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[<64;41;13M")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_reports_no_scroll_target_on_plain_pane() {
+        let (mut app, pane_id, mut rx) = app_with_scroll_runtime(4, b"");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id,
+                direction: ScrollDirection::Up,
+                amount: Some(3),
+            }),
+        });
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "no_scroll_target");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_scroll_unknown_pane_returns_pane_not_found() {
+        let (mut app, _pane_id, _rx) = app_with_scroll_runtime(4, b"");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::PaneScroll(PaneScrollParams {
+                pane_id: "w9:p9".into(),
+                direction: ScrollDirection::Up,
+                amount: None,
+            }),
+        });
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "pane_not_found");
+    }
+
+    #[test]
+    fn api_pane_scroll_rejects_invalid_direction() {
+        let raw = r#"{"id":"req","method":"pane.scroll","params":{"pane_id":"w1:p1","direction":"sideways"}}"#;
+        let parsed = serde_json::from_str::<crate::api::schema::Request>(raw);
+        assert!(parsed.is_err());
     }
 
     fn app_with_linked_worktree() -> App {

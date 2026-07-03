@@ -3,10 +3,10 @@ use crate::api::schema::{
     PaneFocusDirectionParams, PaneInputSetParams, PaneLayoutParams, PaneListParams,
     PaneMoveDestination, PaneMoveParams, PaneNeighborParams, PaneProcessInfoParams, PaneReadParams,
     PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
-    PaneReportMetadataParams, PaneResizeParams, PaneRightClickTarget, PaneSendInputParams,
-    PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneSwapParams, PaneTarget,
-    PaneWaitForOutputParams, PaneZoomMode, PaneZoomParams, ReadFormat, ReadSource, Request,
-    SplitDirection,
+    PaneReportMetadataParams, PaneResizeParams, PaneRightClickTarget, PaneScrollParams,
+    PaneSendInputParams, PaneSendKeysParams, PaneSendTextParams, PaneSplitParams, PaneSwapParams,
+    PaneTarget, PaneWaitForOutputParams, PaneZoomMode, PaneZoomParams, ReadFormat, ReadSource,
+    Request, ScrollDirection, SplitDirection,
 };
 
 pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
@@ -36,6 +36,7 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         "send-text" => pane_send_text(&args[1..]),
         "send-keys" => pane_send_keys(&args[1..]),
         "wait-output" => pane_wait_output(&args[1..]),
+        "scroll" => pane_scroll(&args[1..]),
         "report-agent" => pane_report_agent(&args[1..]),
         "report-agent-session" => pane_report_agent_session(&args[1..]),
         "release-agent" => pane_release_agent(&args[1..]),
@@ -1044,6 +1045,71 @@ fn pane_send_keys(args: &[String]) -> std::io::Result<i32> {
     super::send_ok_request(Method::PaneSendKeys(PaneSendKeysParams { pane_id, keys }))
 }
 
+fn pane_scroll(args: &[String]) -> std::io::Result<i32> {
+    let params = match parse_pane_scroll_args(args) {
+        Ok(params) => params,
+        Err(message) => {
+            eprintln!("{message}");
+            return Ok(2);
+        }
+    };
+
+    super::print_response(&super::send_request(&Request {
+        id: "cli:pane:scroll".into(),
+        method: Method::PaneScroll(params),
+    })?)
+}
+
+fn parse_pane_scroll_args(args: &[String]) -> Result<PaneScrollParams, String> {
+    let usage = "usage: herdr pane scroll <pane_id> up|down [--amount N]";
+    let mut positional: Vec<&String> = Vec::new();
+    let mut amount = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--amount" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("missing value for --amount".into());
+                };
+                amount = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid amount: {value}"))?,
+                );
+                index += 2;
+            }
+            other if other.starts_with("--") => return Err(format!("unknown option: {other}")),
+            _ => {
+                positional.push(&args[index]);
+                index += 1;
+            }
+        }
+    }
+
+    if positional.len() != 2 {
+        return Err(usage.into());
+    }
+    let pane_id = positional[0];
+    let direction = positional[1];
+
+    Ok(PaneScrollParams {
+        pane_id: super::normalize_pane_id(pane_id),
+        direction: parse_scroll_direction(direction)?,
+        amount,
+    })
+}
+
+fn parse_scroll_direction(value: &str) -> Result<ScrollDirection, String> {
+    match value {
+        "up" => Ok(ScrollDirection::Up),
+        "down" => Ok(ScrollDirection::Down),
+        _ => Err(format!(
+            "invalid scroll direction: {value} (expected up or down)"
+        )),
+    }
+}
+
 fn pane_run(args: &[String]) -> std::io::Result<i32> {
     if args.len() < 2 {
         eprintln!("usage: herdr pane run <pane_id> <command>");
@@ -1653,6 +1719,7 @@ fn print_pane_help() {
     eprintln!("  herdr pane close <pane_id>");
     eprintln!("  herdr pane send-text <pane_id> <text>");
     eprintln!("  herdr pane send-keys <pane_id> <key> [key ...]");
+    eprintln!("  herdr pane scroll <pane_id> up|down [--amount N]");
     eprintln!("  herdr pane wait-output <pane_id> (--match TEXT | --regex PATTERN) [--source visible|recent|recent-unwrapped] [--lines N] [--timeout MS] [--raw]");
     eprintln!("  herdr pane report-agent <pane_id> --source ID --agent LABEL --state idle|working|blocked|unknown [--message TEXT] [--seq N] [--agent-session-id ID] [--agent-session-path PATH]");
     eprintln!("  herdr pane report-agent-session <pane_id> --source ID --agent LABEL [--seq N] [--agent-session-id ID] [--agent-session-path PATH]");
@@ -2063,5 +2130,37 @@ mod tests {
         let err = parse_pane_wait_output_args(&args(&["issue-1", "--match", "a", "--regex", "b"]))
             .unwrap_err();
         assert!(err.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn parse_pane_scroll_args_accepts_direction_and_amount() {
+        let params = parse_pane_scroll_args(&args(&["issue-1", "up", "--amount", "5"])).unwrap();
+
+        assert_eq!(params.pane_id, "issue-1");
+        assert_eq!(params.direction, ScrollDirection::Up);
+        assert_eq!(params.amount, Some(5));
+    }
+
+    #[test]
+    fn parse_pane_scroll_args_defaults_amount_to_none() {
+        let params = parse_pane_scroll_args(&args(&["issue-1", "down"])).unwrap();
+
+        assert_eq!(params.pane_id, "issue-1");
+        assert_eq!(params.direction, ScrollDirection::Down);
+        assert_eq!(params.amount, None);
+    }
+
+    #[test]
+    fn parse_pane_scroll_args_rejects_invalid_direction() {
+        let err = parse_pane_scroll_args(&args(&["issue-1", "sideways"])).unwrap_err();
+
+        assert!(err.contains("invalid scroll direction"));
+    }
+
+    #[test]
+    fn parse_pane_scroll_args_rejects_missing_direction() {
+        let err = parse_pane_scroll_args(&args(&["issue-1"])).unwrap_err();
+
+        assert!(err.contains("usage: herdr pane scroll"));
     }
 }
